@@ -394,4 +394,6 @@ me:
     --config deployment/configs/cobotmagic_real.yaml \
     --wait-enter --episodes 1 --steps 0
 
+
+ssh -p 10500 -N -L 8000:127.0.0.1:8000 -o ServerAliveInterval=15 root@js4.blockelite.cn 
   ---
