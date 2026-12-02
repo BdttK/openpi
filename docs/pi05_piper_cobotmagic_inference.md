@@ -427,8 +427,8 @@ CUDA_VISIBLE_DEVICES=2 uv run --no-dev scripts/serve_policy.py \
 
 ```bash
 cd /root/gk/openpi
-CUDA_VISIBLE_DEVICES=6 uv run --no-dev scripts/serve_policy.py \
-  --port 8000 \
+CUDA_VISIBLE_DEVICES=2 uv run --no-dev scripts/serve_policy.py \
+  --port 8001 \
   policy:checkpoint \
   --policy.config=pi05_piper \
   --policy.dir=/root/gk/openpi/checkpoints/pi05_cobotmagic/20000
@@ -436,18 +436,10 @@ CUDA_VISIBLE_DEVICES=6 uv run --no-dev scripts/serve_policy.py \
 
 ### ③ 多任务 exp8 10k（11 个任务）
 
-⚠️ exp8 的 norm_stats 目录叫 `cobotmagic_Real_multitask_train`，而 `pi05_piper` 配置按 `repo_id`
-（`cobotmagic_Real_items_handover_train`）去查。先补软链再启动（幂等；**重新下载权重后必须重跑**）：
-
-```bash
-ln -sfn cobotmagic_Real_multitask_train \
-  /root/gk/openpi/checkpoints/cobotmagic-multitask-pi05-exp8-step10000/assets/RoboSynChallenge/cobotmagic_Real_items_handover_train
-```
-
 ```bash
 cd /root/gk/openpi
-CUDA_VISIBLE_DEVICES=2 uv run --no-dev scripts/serve_policy.py \
-  --port 8000 \
+CUDA_VISIBLE_DEVICES=1 uv run --no-dev scripts/serve_policy.py \
+  --port 8001 \
   policy:checkpoint \
   --policy.config=pi05_piper \
   --policy.dir=/root/gk/openpi/checkpoints/cobotmagic-multitask-pi05-exp8-step10000
@@ -456,23 +448,24 @@ CUDA_VISIBLE_DEVICES=2 uv run --no-dev scripts/serve_policy.py \
 ### ④ 多任务 exp8 20k（11 个任务）
 
 ```bash
-ln -sfn cobotmagic_Real_multitask_train \
-  /root/gk/openpi/checkpoints/cobotmagic-multitask-pi05-exp8-step20000/assets/RoboSynChallenge/cobotmagic_Real_items_handover_train
-```
-
-```bash
 cd /root/gk/openpi
-CUDA_VISIBLE_DEVICES=2 uv run --no-dev scripts/serve_policy.py \
-  --port 8000 \
+CUDA_VISIBLE_DEVICES=6 uv run --no-dev scripts/serve_policy.py \
+  --port 8001 \
   policy:checkpoint \
   --policy.config=pi05_piper \
   --policy.dir=/root/gk/openpi/checkpoints/cobotmagic-multitask-pi05-exp8-step20000
 ```
 
-> 两个软链已在 2026-12-02 建好并验证过（`load_norm_stats` 能正常读到 `state/actions`）。
-> 如果启动时报 `FileNotFoundError: Norm stats file not found at: .../cobotmagic_Real_items_handover_train/norm_stats.json`，
-> 就是这条软链没建，按上面命令补上即可。软链指向的是 11 任务合并 stats，**不要**改成单任务那份。
-
+> **exp8 两个目录需要一条软链才能用 `pi05_piper` 配置启动**：exp8 的 norm_stats 存在
+> `assets/RoboSynChallenge/cobotmagic_Real_multitask_train/`，而 `pi05_piper` 里 `repo_id`
+> 决定 openpi 会去找 `cobotmagic_Real_items_handover_train`。两个目录里都已经建好软链：
+>
+> ```bash
+> ln -sfn cobotmagic_Real_multitask_train \
+>   <ckpt>/assets/RoboSynChallenge/cobotmagic_Real_items_handover_train
+> ```
+>
+> 若以后重新下载 exp8 权重，记得重跑这条。
 
 ### 通用检查 / 停止
 
