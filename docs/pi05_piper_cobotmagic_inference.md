@@ -318,13 +318,12 @@ me:
 一、服务器（这台，10.30.40.5）
 
   启动 π₀.₅ 服务（前台，推荐先这样看日志）
-
   cd /root/gk/openpi
-  CUDA_VISIBLE_DEVICES=2 uv run --no-dev scripts/serve_policy.py \
-    --port 8000 \
+  CUDA_VISIBLE_DEVICES=6 uv run --no-dev scripts/serve_policy.py \
+    --port 8001 \
     policy:checkpoint \
     --policy.config=pi05_piper \
-    --policy.dir=/root/gk/openpi/checkpoints/pi05_cobotmagic/400
+    --policy.dir=/root/gk/openpi/checkpoints/pi05_cobotmagic/20000
 
   ▎ --port 必须在 policy:checkpoint 前面，否则 tyro 报 Unrecognized
   ▎ options。
@@ -397,3 +396,107 @@ me:
 
 ssh -p 10500 -N -L 8000:127.0.0.1:8000 -o ServerAliveInterval=15 root@js4.blockelite.cn 
   ---
+---
+
+## 我常用的启动命令（复制即用）
+
+现有 π₀.₅ ckpt 共 4 个（`checkpoints/` 下；两个 exp8 是指向 `/data/gk_ckpts/openpi/` 的软链）：
+
+| ckpt 目录 | 任务 | 步数 | 备注 |
+|---|---|---|---|
+| `checkpoints/pi05_cobotmagic/400` | **单任务** items_handover（exp5） | **400** | val 0.01454，目前部署在用的那个 |
+| `checkpoints/pi05_cobotmagic/20000` | **单任务** items_handover（exp6） | **20k** | EMA，val 0.03477（不是 best；exp6 best 是 step500） |
+| `checkpoints/cobotmagic-multitask-pi05-exp8-step10000` | **多任务**（11 个任务，exp8） | **10k** | EMA，val 0.01959（49,065 帧口径） |
+| `checkpoints/cobotmagic-multitask-pi05-exp8-step20000` | **多任务**（11 个任务，exp8） | **20k** | EMA，val 0.03089 |
+
+> 每个 ckpt 的 `assets/.../norm_stats.json` 必须与权重配对使用：单任务是 items_handover 的 stats，
+> exp8 是 11 任务合并的 stats，不能互换。
+
+### ① 单任务 400（exp5，当前在用）
+
+```bash
+cd /root/gk/openpi
+CUDA_VISIBLE_DEVICES=2 uv run --no-dev scripts/serve_policy.py \
+  --port 8000 \
+  policy:checkpoint \
+  --policy.config=pi05_piper \
+  --policy.dir=/root/gk/openpi/checkpoints/pi05_cobotmagic/400
+```
+
+### ② 单任务 exp6 20000
+
+```bash
+cd /root/gk/openpi
+CUDA_VISIBLE_DEVICES=6 uv run --no-dev scripts/serve_policy.py \
+  --port 8000 \
+  policy:checkpoint \
+  --policy.config=pi05_piper \
+  --policy.dir=/root/gk/openpi/checkpoints/pi05_cobotmagic/20000
+```
+
+### ③ 多任务 exp8 10k（11 个任务）
+
+⚠️ exp8 的 norm_stats 目录叫 `cobotmagic_Real_multitask_train`，而 `pi05_piper` 配置按 `repo_id`
+（`cobotmagic_Real_items_handover_train`）去查。先补软链再启动（幂等；**重新下载权重后必须重跑**）：
+
+```bash
+ln -sfn cobotmagic_Real_multitask_train \
+  /root/gk/openpi/checkpoints/cobotmagic-multitask-pi05-exp8-step10000/assets/RoboSynChallenge/cobotmagic_Real_items_handover_train
+```
+
+```bash
+cd /root/gk/openpi
+CUDA_VISIBLE_DEVICES=2 uv run --no-dev scripts/serve_policy.py \
+  --port 8000 \
+  policy:checkpoint \
+  --policy.config=pi05_piper \
+  --policy.dir=/root/gk/openpi/checkpoints/cobotmagic-multitask-pi05-exp8-step10000
+```
+
+### ④ 多任务 exp8 20k（11 个任务）
+
+```bash
+ln -sfn cobotmagic_Real_multitask_train \
+  /root/gk/openpi/checkpoints/cobotmagic-multitask-pi05-exp8-step20000/assets/RoboSynChallenge/cobotmagic_Real_items_handover_train
+```
+
+```bash
+cd /root/gk/openpi
+CUDA_VISIBLE_DEVICES=2 uv run --no-dev scripts/serve_policy.py \
+  --port 8000 \
+  policy:checkpoint \
+  --policy.config=pi05_piper \
+  --policy.dir=/root/gk/openpi/checkpoints/cobotmagic-multitask-pi05-exp8-step20000
+```
+
+> 两个软链已在 2026-12-02 建好并验证过（`load_norm_stats` 能正常读到 `state/actions`）。
+> 如果启动时报 `FileNotFoundError: Norm stats file not found at: .../cobotmagic_Real_items_handover_train/norm_stats.json`，
+> 就是这条软链没建，按上面命令补上即可。软链指向的是 11 任务合并 stats，**不要**改成单任务那份。
+
+
+### 通用检查 / 停止
+
+```bash
+# 健康检查
+curl http://127.0.0.1:8000/healthz          # 本机
+curl http://10.30.40.5:8000/healthz         # 台式机侧
+# 看日志（nohup 后台启动时）
+tail -f /root/gk/ops/serve_pi05.log
+# 停止
+pkill -f "serve_policy.py --port 8000"
+```
+
+### 台式机（π₀.₅ 客户端，连 :8000）
+
+```bash
+cd /home/agilex/gk/FastWAM-RL
+python deployment/rollout_openpi.py --host 127.0.0.1 \
+  --config deployment/configs/cobotmagic_real.yaml \
+  --prompt "Pick up the pen, hand it over to the other arm and then place it in to the pen holder" \
+  --wait-enter --episodes 1 --steps 0
+```
+
+- 单任务（400 / exp6）：`--prompt` 用上面这句（和训练一致）。
+- 多任务（exp8）：换成当前任务对应的 instruction，11 条原文见 `split_manifest.json`
+  或 FastWAM 文档里的同一张表（items_handover 也是这一句）。
+- 不传 `--prompt` 时默认取 `config.py` 里 `pi05_piper` 的 `default_prompt`（items_handover）。

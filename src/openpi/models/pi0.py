@@ -45,6 +45,27 @@ def make_attn_mask(input_mask, mask_ar):
 
 
 @at.typecheck
+def rtc_inpaint_actions(x_t, noise, action_prefix, prefix_mask, time):
+    """RTC inpainting: replace masked positions of ``x_t`` with the noised clean prefix.
+
+    The flow-matching path is ``x_t = t * noise + (1 - t) * action`` (t=1 is noise),
+    so the prefix trajectory at flow time ``t`` is fully determined.
+    ``prefix_mask`` is broadcastable to ``x_t`` (e.g. shape ``[..., ah, 1]``).
+    """
+    prefix_x_t = time * noise + (1.0 - time) * action_prefix
+    return x_t + prefix_mask * (prefix_x_t - x_t)
+
+
+def rtc_guide_velocity(v_pred, noise, action_prefix, prefix_mask, guidance_weight):
+    """RTC soft guidance: pull masked velocity positions toward the known prefix velocity.
+
+    ``guidance_weight == 1`` hard-freezes the prefix; ``0`` leaves the model's
+    prediction untouched (only the input inpainting remains).
+    """
+    weight = prefix_mask * float(guidance_weight)
+    return v_pred + weight * ((noise - action_prefix) - v_pred)
+
+
 def posemb_sincos(
     pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
 ) -> at.Float[at.Array, "b {embedding_dim}"]:
@@ -221,7 +242,19 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        action_prefix: at.Float[at.Array, "b ah ad"] | None = None,
+        prefix_mask: at.Float[at.Array, "b ah"] | None = None,
+        guidance_weight: float = 1.0,
     ) -> _model.Actions:
+        """Sample an action chunk with optional real-time-chunking (RTC) prefix conditioning.
+
+        ``action_prefix`` holds clean target actions (normalized model space) for the first
+        steps of the chunk and ``prefix_mask`` selects which steps/dimensions are constrained.
+        During denoising the prefix positions are inpainted with the noised prefix, and the
+        model velocity there is softly pulled toward the known prefix velocity
+        ``noise - action_prefix`` with weight ``guidance_weight`` (1.0 = hard freeze).
+        This is the "soft masking" / inpainting formulation from Real-Time Chunking.
+        """
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -229,6 +262,15 @@ class Pi0(_model.BaseModel):
         batch_size = observation.state.shape[0]
         if noise is None:
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+
+        # RTC: pre-compute constants outside the denoising loop. Shapes are fixed so the
+        # jitted function is not retraced when the prefix length changes.
+        rtc_enabled = action_prefix is not None
+        if rtc_enabled:
+            if prefix_mask is None:
+                raise ValueError("`action_prefix` requires `prefix_mask`")
+            rtc_mask = jnp.clip(jnp.asarray(prefix_mask, dtype=noise.dtype), 0.0, 1.0)[..., None]
+            rtc_prefix = jnp.asarray(action_prefix, dtype=noise.dtype)
 
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
@@ -238,8 +280,11 @@ class Pi0(_model.BaseModel):
 
         def step(carry):
             x_t, time = carry
+            model_input = x_t
+            if rtc_enabled:
+                model_input = rtc_inpaint_actions(x_t, noise, rtc_prefix, rtc_mask, time)
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
+                observation, model_input, jnp.broadcast_to(time, batch_size)
             )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other
@@ -267,6 +312,9 @@ class Pi0(_model.BaseModel):
             )
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            if rtc_enabled:
+                # Soft guidance toward the known prefix velocity on the masked positions.
+                v_t = rtc_guide_velocity(v_t, noise, rtc_prefix, rtc_mask, guidance_weight)
 
             return x_t + dt * v_t, time + dt
 

@@ -33,6 +33,8 @@ class Policy(BasePolicy):
         metadata: dict[str, Any] | None = None,
         pytorch_device: str = "cpu",
         is_pytorch: bool = False,
+        rtc_action_transform: _transforms.DataTransformFn | None = None,
+        rtc_supported: bool = False,
     ):
         """Initialize the Policy.
 
@@ -46,6 +48,9 @@ class Policy(BasePolicy):
             pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda:0").
                           Only relevant when is_pytorch=True.
             is_pytorch: Whether the model is a PyTorch model. If False, assumes JAX model.
+            rtc_action_transform: Maps raw client-space action prefixes to the normalized
+                model action space (normally the serving `Normalize` transform).
+            rtc_supported: Whether `infer` accepts a request-level "rtc" block.
         """
         self._model = model
         self._input_transform = _transforms.compose(transforms)
@@ -54,6 +59,8 @@ class Policy(BasePolicy):
         self._metadata = metadata or {}
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
+        self._rtc_action_transform = rtc_action_transform
+        self._rtc_supported = rtc_supported
 
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
@@ -66,6 +73,12 @@ class Policy(BasePolicy):
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+        # Real-time chunking: the client may attach an `"rtc"` block describing the
+        # actions it will execute while this request is in flight. Strip it before the
+        # input transforms so it never reaches Observation.from_dict.
+        rtc = obs["rtc"] if isinstance(obs, dict) and "rtc" in obs else None
+        if rtc is not None:
+            obs = {key: value for key, value in obs.items() if key != "rtc"}
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -87,6 +100,22 @@ class Policy(BasePolicy):
                 noise = noise[None, ...]  # Make it (1, action_horizon, action_dim)
             sample_kwargs["noise"] = noise
 
+        rtc_info = None
+        if rtc is not None:
+            rtc_kwargs = self._prepare_rtc_kwargs(rtc)
+            for key, value in rtc_kwargs.items():
+                if isinstance(value, np.ndarray):
+                    value = (
+                        torch.from_numpy(value).to(self._pytorch_device)
+                        if self._is_pytorch_model
+                        else jnp.asarray(value)
+                    )
+                sample_kwargs[key] = value
+            rtc_info = {
+                "prefix_len": int(np.count_nonzero(rtc_kwargs["prefix_mask"])),
+                "guidance_weight": rtc_kwargs["guidance_weight"],
+            }
+
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
         outputs = {
@@ -103,11 +132,63 @@ class Policy(BasePolicy):
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
+        if rtc_info is not None:
+            outputs["rtc"] = {"enabled": True, **rtc_info}
         return outputs
 
     @property
     def metadata(self) -> dict[str, Any]:
         return self._metadata
+
+    @property
+    def rtc_supported(self) -> bool:
+        return self._rtc_supported
+
+    def _model_action_shape(self) -> tuple[int, int]:
+        if self._is_pytorch_model:
+            return int(self._model.config.action_horizon), int(self._model.config.action_dim)
+        return int(self._model.action_horizon), int(self._model.action_dim)
+
+    def _prepare_rtc_kwargs(self, rtc: dict) -> dict[str, Any]:
+        """Normalize a client RTC prefix and turn it into fixed-shape sampler kwargs."""
+        if not self._rtc_supported:
+            raise ValueError(
+                "RTC was requested but this policy/model does not support prefix conditioning; "
+                "only pi0 / pi0.5 flow-matching checkpoints do."
+            )
+        if self._rtc_action_transform is None:
+            raise ValueError("RTC was requested but no action normalization transform is configured.")
+        if "action_prefix" not in rtc:
+            raise ValueError("RTC request is missing 'action_prefix'")
+        prefix = np.asarray(rtc["action_prefix"], dtype=np.float32)
+        if prefix.ndim != 2:
+            raise ValueError(f"RTC 'action_prefix' must be 2D (steps, action_dim), got {prefix.shape}")
+        horizon, action_dim = self._model_action_shape()
+        prefix_len = int(rtc.get("prefix_len", len(prefix)))
+        prefix_len = max(0, min(prefix_len, len(prefix), horizon))
+        guidance = float(rtc.get("guidance_weight", 0.5))
+        if not 0.0 <= guidance <= 1.0:
+            raise ValueError(f"RTC 'guidance_weight' must be in [0, 1], got {guidance}")
+
+        prefix_buf = np.zeros((1, horizon, action_dim), dtype=np.float32)
+        mask = np.zeros((1, horizon), dtype=np.float32)
+        if prefix_len > 0:
+            normalized = np.asarray(
+                self._rtc_action_transform({"actions": prefix[:prefix_len]})["actions"], dtype=np.float32
+            )
+            if normalized.ndim != 2 or normalized.shape[0] != prefix_len:
+                raise ValueError(f"RTC prefix transform returned unexpected shape {normalized.shape}")
+            if normalized.shape[-1] > action_dim:
+                raise ValueError(
+                    f"RTC prefix has {normalized.shape[-1]} dims, model action_dim is {action_dim}"
+                )
+            prefix_buf[0, :prefix_len, : normalized.shape[-1]] = normalized
+            mask[0, :prefix_len] = 1.0
+        return {
+            "action_prefix": prefix_buf,
+            "prefix_mask": mask,
+            "guidance_weight": guidance,
+        }
 
 
 class PolicyRecorder(_base_policy.BasePolicy):

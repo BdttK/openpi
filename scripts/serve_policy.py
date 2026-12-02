@@ -98,7 +98,12 @@ def create_policy(args: Args) -> _policy.Policy:
 
 def main(args: Args) -> None:
     policy = create_policy(args)
-    policy_metadata = policy.metadata
+    # Advertise request-level RTC (real-time chunking) support to the robot client:
+    # the client then sends {"rtc": {"action_prefix": ..., "guidance_weight": ...}}
+    # with each request so new chunks are conditioned on the actions it is executing
+    # while inference runs (removes the stall/jump at chunk boundaries).
+    policy_metadata = dict(policy.metadata)
+    policy_metadata.setdefault("rtc", bool(getattr(policy, "rtc_supported", False)))
 
     # Record the policy's behavior.
     if args.record:

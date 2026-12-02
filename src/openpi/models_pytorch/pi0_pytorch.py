@@ -374,8 +374,23 @@ class PI0Pytorch(nn.Module):
         return F.mse_loss(u_t, v_t, reduction="none")
 
     @torch.no_grad()
-    def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
-        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+    def sample_actions(
+        self,
+        device,
+        observation,
+        noise=None,
+        num_steps=10,
+        action_prefix=None,
+        prefix_mask=None,
+        guidance_weight: float = 1.0,
+    ) -> Tensor:
+        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors).
+
+        ``action_prefix``/``prefix_mask`` implement RTC prefix conditioning in the same
+        way as the JAX sampler: prefix positions are inpainted with the noised clean
+        prefix at every denoising step and their velocity is softly pulled toward
+        ``noise - action_prefix`` with weight ``guidance_weight`` (1.0 = hard freeze).
+        """
         bsize = observation.state.shape[0]
         if noise is None:
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
@@ -402,17 +417,33 @@ class PI0Pytorch(nn.Module):
         dt = -1.0 / num_steps
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
 
+        rtc_enabled = action_prefix is not None
+        if rtc_enabled:
+            if prefix_mask is None:
+                raise ValueError("`action_prefix` requires `prefix_mask`")
+            initial_noise = noise
+            rtc_prefix = action_prefix.to(device=device, dtype=initial_noise.dtype)
+            rtc_mask = prefix_mask.to(device=device, dtype=initial_noise.dtype).unsqueeze(-1)
+            rtc_weight = rtc_mask * float(guidance_weight)
+            rtc_velocity = initial_noise - rtc_prefix
+
         x_t = noise
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
         while time >= -dt / 2:
             expanded_time = time.expand(bsize)
+            model_input = x_t
+            if rtc_enabled:
+                prefix_x_t = time * initial_noise + (1.0 - time) * rtc_prefix
+                model_input = x_t + rtc_mask * (prefix_x_t - x_t)
             v_t = self.denoise_step(
                 state,
                 prefix_pad_masks,
                 past_key_values,
-                x_t,
+                model_input,
                 expanded_time,
             )
+            if rtc_enabled:
+                v_t = v_t + rtc_weight * (rtc_velocity - v_t)
 
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = x_t + dt * v_t

@@ -72,18 +72,20 @@ def create_trained_policy(
         except ImportError:
             pytorch_device = "cpu"
 
+    normalize = transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm)
+    unnormalize = transforms.Unnormalize(norm_stats, use_quantiles=data_config.use_quantile_norm)
     return _policy.Policy(
         model,
         transforms=[
             *repack_transforms.inputs,
             transforms.InjectDefaultPrompt(default_prompt),
             *data_config.data_transforms.inputs,
-            transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+            normalize,
             *data_config.model_transforms.inputs,
         ],
         output_transforms=[
             *data_config.model_transforms.outputs,
-            transforms.Unnormalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+            unnormalize,
             *data_config.data_transforms.outputs,
             *repack_transforms.outputs,
         ],
@@ -91,4 +93,8 @@ def create_trained_policy(
         metadata=train_config.policy_metadata,
         is_pytorch=is_pytorch,
         pytorch_device=pytorch_device if is_pytorch else None,
+        # RTC prefixes arrive in the client's (un-normalized) action space, while the
+        # sampler operates on normalized actions, so reuse the serving Normalize transform.
+        rtc_action_transform=normalize,
+        rtc_supported=train_config.model.model_type in (_model.ModelType.PI0, _model.ModelType.PI05),
     )
